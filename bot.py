@@ -1,5 +1,5 @@
 """
-Traffic Black Box — Telegram-бот для Render (1 файл)
+Traffic Black Box v3 — умная админ-панель + обязательная подписка на каналы
 Запуск: python bot.py
 """
 
@@ -18,6 +18,8 @@ import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
@@ -35,7 +37,6 @@ ADMIN_IDS = {43741365, 8880647360}
 DB_PATH = os.getenv("DB_PATH", "blackbox.db")
 TIKTOK_CHANNEL = "@portalnr"
 
-# Настройки по умолчанию (меняются в БД через /set)
 CPM = 1.0
 MIN_VIEWS = 500
 MAX_VIEWS = 500000
@@ -44,7 +45,6 @@ MIN_WITHDRAW = 5.0
 REFERRAL_BONUS = 0.5
 REFERRER_MIN_AGE_MIN = 5
 WITHDRAWAL_COOLDOWN_HOURS = 0
-
 CAPTCHA_MAX_ATTEMPTS = 5
 
 
@@ -57,69 +57,41 @@ def is_admin(uid: int) -> bool:
 # ════════════════════════════════════════════════════════════
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    first_name TEXT,
-    referrer_id INTEGER,
-    balance REAL DEFAULT 0.0,
-    total_earned REAL DEFAULT 0.0,
-    referrals_count INTEGER DEFAULT 0,
-    tiktok_count INTEGER DEFAULT 0,
-    created_at TEXT,
-    is_banned INTEGER DEFAULT 0
+    user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+    referrer_id INTEGER, balance REAL DEFAULT 0.0, total_earned REAL DEFAULT 0.0,
+    referrals_count INTEGER DEFAULT 0, tiktok_count INTEGER DEFAULT 0,
+    created_at TEXT, is_banned INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS referrals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    referrer_id INTEGER NOT NULL,
-    referred_id INTEGER NOT NULL UNIQUE,
-    bonus REAL DEFAULT 0.5,
-    created_at TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT, referrer_id INTEGER NOT NULL,
+    referred_id INTEGER NOT NULL UNIQUE, bonus REAL DEFAULT 0.5, created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS withdrawals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    amount REAL NOT NULL,
-    method TEXT NOT NULL,
-    wallet TEXT NOT NULL,
-    status TEXT DEFAULT 'pending',
-    created_at TEXT,
-    processed_at TEXT,
-    admin_comment TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount REAL NOT NULL,
+    method TEXT NOT NULL, wallet TEXT NOT NULL, status TEXT DEFAULT 'pending',
+    created_at TEXT, processed_at TEXT, admin_comment TEXT
 );
 CREATE TABLE IF NOT EXISTS tiktok_submissions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    video_url TEXT NOT NULL,
-    video_id TEXT,
-    status TEXT DEFAULT 'pending',
-    views_count INTEGER DEFAULT 0,
-    bonus_viral INTEGER DEFAULT 0,
-    bonus_quality INTEGER DEFAULT 0,
-    final_payout REAL DEFAULT 0,
-    admin_comment TEXT,
-    submitted_at TEXT,
-    verified_at TEXT,
-    screenshot_id TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, video_url TEXT NOT NULL,
+    video_id TEXT, status TEXT DEFAULT 'pending', views_count INTEGER DEFAULT 0,
+    bonus_viral INTEGER DEFAULT 0, bonus_quality INTEGER DEFAULT 0,
+    final_payout REAL DEFAULT 0, admin_comment TEXT, submitted_at TEXT,
+    verified_at TEXT, screenshot_id TEXT
 );
 CREATE TABLE IF NOT EXISTS transactions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    type TEXT NOT NULL,
-    amount REAL NOT NULL,
-    meta TEXT,
-    created_at TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, type TEXT NOT NULL,
+    amount REAL NOT NULL, meta TEXT, created_at TEXT
 );
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS captcha_pending (
-    user_id INTEGER PRIMARY KEY,
-    referrer_id INTEGER,
-    question TEXT,
-    answer INTEGER,
-    options TEXT,
-    attempts INTEGER DEFAULT 0,
+    user_id INTEGER PRIMARY KEY, referrer_id INTEGER, question TEXT,
+    answer INTEGER, options TEXT, attempts INTEGER DEFAULT 0, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS required_channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    invite_link TEXT,
     created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ref ON referrals(referrer_id);
@@ -140,8 +112,8 @@ async def init_db():
 
 
 async def reload_settings():
-    global CPM, MIN_VIEWS, MAX_VIEWS, MAX_VIDEOS_PER_DAY
-    global MIN_WITHDRAW, REFERRAL_BONUS, REFERRER_MIN_AGE_MIN, WITHDRAWAL_COOLDOWN_HOURS
+    global CPM, MIN_VIEWS, MAX_VIEWS, MAX_VIDEOS_PER_DAY, MIN_WITHDRAW, REFERRAL_BONUS
+    global REFERRER_MIN_AGE_MIN, WITHDRAWAL_COOLDOWN_HOURS
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute("SELECT key, value FROM settings") as cur:
@@ -160,9 +132,8 @@ async def reload_settings():
 
 async def save_setting(key: str, value: str) -> bool:
     allowed = {
-        "cpm", "min_views", "max_views", "max_videos_per_day",
-        "min_withdraw", "referral_bonus", "referrer_min_age_min",
-        "withdrawal_cooldown_hours"
+        "cpm", "min_views", "max_views", "max_videos_per_day", "min_withdraw",
+        "referral_bonus", "referrer_min_age_min", "withdrawal_cooldown_hours"
     }
     if key not in allowed:
         return False
@@ -173,6 +144,63 @@ async def save_setting(key: str, value: str) -> bool:
     return True
 
 
+# ════════════════════════════════════════════════════════════
+# ОБЯЗАТЕЛЬНЫЕ КАНАЛЫ
+# ════════════════════════════════════════════════════════════
+async def get_required_channels():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM required_channels ORDER BY id") as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def add_required_channel(chat_id: str, title: str, invite_link: str = None) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO required_channels(chat_id, title, invite_link, created_at) VALUES(?,?,?,?)",
+            (chat_id, title, invite_link, now_iso())
+        )
+        await db.commit()
+        return cur.lastrowid
+
+
+async def remove_required_channel(cid: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM required_channels WHERE id=?", (cid,))
+        await db.commit()
+
+
+async def check_subscriptions(bot: Bot, user_id: int) -> list:
+    channels = await get_required_channels()
+    not_subbed = []
+    for ch in channels:
+        try:
+            chat_id = int(ch["chat_id"]) if ch["chat_id"].lstrip("-").isdigit() else ch["chat_id"]
+            member = await bot.get_chat_member(chat_id, user_id)
+            if member.status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                not_subbed.append(ch)
+        except TelegramBadRequest:
+            not_subbed.append(ch)
+        except Exception:
+            not_subbed.append(ch)
+    return not_subbed
+
+
+def subscription_kb(not_subbed):
+    rows = []
+    for ch in not_subbed:
+        link = ch.get("invite_link")
+        if link:
+            rows.append([InlineKeyboardButton(text=f"📢 {ch['title']}", url=link)])
+        elif str(ch["chat_id"]).startswith("@"):
+            rows.append([InlineKeyboardButton(text=f"📢 {ch['title']}", url=f"https://t.me/{ch['chat_id'][1:]}")])
+    rows.append([InlineKeyboardButton(text="✅ Я подписался", callback_data="sub:check")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ════════════════════════════════════════════════════════════
+# CRUD ПОЛЬЗОВАТЕЛЕЙ / РЕФЕРАЛОВ / ВЫВОДОВ / TIKTOK
+# ════════════════════════════════════════════════════════════
 async def get_user(uid: int) -> Optional[dict]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -184,8 +212,7 @@ async def get_user(uid: int) -> Optional[dict]:
 async def create_user(uid: int, username: str, first_name: str, referrer_id=None):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT OR IGNORE INTO users(user_id,username,first_name,referrer_id,created_at) "
-            "VALUES(?,?,?,?,?)",
+            "INSERT OR IGNORE INTO users(user_id,username,first_name,referrer_id,created_at) VALUES(?,?,?,?,?)",
             (uid, username or "", first_name or "", referrer_id, now_iso())
         )
         await db.commit()
@@ -232,10 +259,7 @@ async def register_referral(referrer_id: int, referred_id: int, bonus: float) ->
                 "INSERT INTO referrals(referrer_id,referred_id,bonus,created_at) VALUES(?,?,?,?)",
                 (referrer_id, referred_id, bonus, now_iso())
             )
-            await db.execute(
-                "UPDATE users SET referrals_count = referrals_count + 1 WHERE user_id=?",
-                (referrer_id,)
-            )
+            await db.execute("UPDATE users SET referrals_count = referrals_count + 1 WHERE user_id=?", (referrer_id,))
             await db.commit()
             return True
         except sqlite3.IntegrityError:
@@ -247,8 +271,7 @@ async def get_top_refs(limit=10):
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT user_id, username, first_name, referrals_count, total_earned "
-            "FROM users WHERE referrals_count > 0 ORDER BY referrals_count DESC LIMIT ?",
-            (limit,)
+            "FROM users WHERE referrals_count > 0 ORDER BY referrals_count DESC LIMIT ?", (limit,)
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
@@ -293,23 +316,18 @@ async def get_pending_withdrawals(limit=20):
 
 async def has_pending_withdrawal(uid: int) -> bool:
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT 1 FROM withdrawals WHERE user_id=? AND status='pending'", (uid,)
-        ) as cur:
+        async with db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='pending'", (uid,)) as cur:
             return await cur.fetchone() is not None
 
 
 async def create_tiktok(uid: int, url: str, vid: str, screenshot_id: str) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "INSERT INTO tiktok_submissions(user_id,video_url,video_id,submitted_at,screenshot_id,status) "
-            "VALUES(?,?,?,?,?,?)",
+            "INSERT INTO tiktok_submissions(user_id,video_url,video_id,submitted_at,screenshot_id,status) VALUES(?,?,?,?,?,?)",
             (uid, url, vid, now_iso(), screenshot_id, "pending")
         )
         tid = cur.lastrowid
-        await db.execute(
-            "UPDATE users SET tiktok_count = tiktok_count + 1 WHERE user_id=?", (uid,)
-        )
+        await db.execute("UPDATE users SET tiktok_count = tiktok_count + 1 WHERE user_id=?", (uid,))
         await db.commit()
         return tid
 
@@ -345,8 +363,7 @@ async def count_tiktok_today(uid: int) -> int:
     since = (datetime.now() - timedelta(hours=24)).isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT COUNT(*) FROM tiktok_submissions WHERE user_id=? AND submitted_at>?",
-            (uid, since)
+            "SELECT COUNT(*) FROM tiktok_submissions WHERE user_id=? AND submitted_at>?", (uid, since)
         ) as cur:
             row = await cur.fetchone()
             return row[0] if row else 0
@@ -362,8 +379,7 @@ async def get_user_tk_stats(uid: int):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT COUNT(*) as cnt, COALESCE(SUM(views_count),0) as views, "
-            "COALESCE(SUM(final_payout),0) as paid "
+            "SELECT COUNT(*) as cnt, COALESCE(SUM(views_count),0) as views, COALESCE(SUM(final_payout),0) as paid "
             "FROM tiktok_submissions WHERE user_id=? AND status='approved'", (uid,)
         ) as cur:
             row = await cur.fetchone()
@@ -374,8 +390,8 @@ async def get_best_video(uid: int):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT * FROM tiktok_submissions WHERE user_id=? AND status='approved' "
-            "ORDER BY views_count DESC LIMIT 1", (uid,)
+            "SELECT * FROM tiktok_submissions WHERE user_id=? AND status='approved' ORDER BY views_count DESC LIMIT 1",
+            (uid,)
         ) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
@@ -408,6 +424,15 @@ async def get_user_history(uid: int, limit=20):
             "SELECT * FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit)
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+
+async def find_user_by_username(username: str):
+    username = username.lstrip("@").lower()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM users WHERE LOWER(username)=?", (username,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
 
 
 # ════════════════════════════════════════════════════════════
@@ -493,6 +518,24 @@ class AdminBroadcast(StatesGroup):
     waiting = State()
 
 
+class AdminChannel(StatesGroup):
+    waiting_id = State()
+    waiting_title = State()
+    waiting_link = State()
+
+
+class AdminUser(StatesGroup):
+    waiting_query = State()
+    waiting_amount = State()
+    waiting_ban_id = State()
+    waiting_unban_id = State()
+
+
+class AdminSet(StatesGroup):
+    waiting_key = State()
+    waiting_value = State()
+
+
 # ════════════════════════════════════════════════════════════
 # ХЕЛПЕРЫ
 # ════════════════════════════════════════════════════════════
@@ -564,7 +607,7 @@ def validate_wallet(method: str, text: str):
         return True, s
     if method == "usdt":
         if len(s) < 20 or not re.match(r"^[a-zA-Z0-9]+$", s):
-            return False, "❌ Похоже, это не USDT TRC20 (34 символа, T...)"
+            return False, "❌ Похоже, это не USDT TRC20"
         return True, s
     if len(s) < 10:
         return False, "❌ Слишком короткий адрес"
@@ -614,10 +657,7 @@ def back_kb():
 
 
 def profile_back_kb():
-    return kb([
-        [btn("📋 История", "menu:history")],
-        [btn("🔙 Назад", "menu:main")],
-    ])
+    return kb([[btn("📋 История", "menu:history")], [btn("🔙 Назад", "menu:main")]])
 
 
 def tiktok_menu_kb():
@@ -641,10 +681,7 @@ def methods_kb():
 
 
 def confirm_kb():
-    return kb([
-        [btn("✅ Подтвердить", "wd:confirm")],
-        [btn("❌ Отмена", "menu:main")],
-    ])
+    return kb([[btn("✅ Подтвердить", "wd:confirm")], [btn("❌ Отмена", "menu:main")]])
 
 
 def captcha_kb(options):
@@ -655,7 +692,8 @@ def admin_menu_kb():
     return kb([
         [btn("📊 Статистика", "admin:stats"), btn("💸 Выводы", "admin:wd")],
         [btn("🎬 TikTok", "admin:tk"), btn("⚙️ Настройки", "admin:settings")],
-        [btn("📢 Рассылка", "admin:broadcast")],
+        [btn("📢 Каналы", "admin:channels"), btn("👥 Пользователи", "admin:users")],
+        [btn("📢 Рассылка", "admin:broadcast"), btn("ℹ️ Помощь", "admin:help")],
         [btn("🔙 Назад", "menu:main")],
     ])
 
@@ -665,10 +703,7 @@ def admin_wd_kb(wid):
 
 
 def admin_tk_initial_kb(tid):
-    return kb([
-        [btn("✏️ Ввести просмотры", f"adtk:views:{tid}")],
-        [btn("❌ Отклонить", f"adtk:no:{tid}")],
-    ])
+    return kb([[btn("✏️ Ввести просмотры", f"adtk:views:{tid}")], [btn("❌ Отклонить", f"adtk:no:{tid}")]])
 
 
 def admin_tk_preview_kb(tid, sub):
@@ -723,7 +758,7 @@ def _tk_preview_text(sub, calc):
 router = Router()
 
 
-# ── START ────────────────────────────────────────────────────
+# ── START + ОБЯЗАТЕЛЬНАЯ ПОДПИСКА ───────────────────────────
 @router.message(CommandStart())
 async def cmd_start(msg: Message, state: FSMContext):
     await state.clear()
@@ -734,6 +769,11 @@ async def cmd_start(msg: Message, state: FSMContext):
     if existing:
         if existing["is_banned"]:
             return await msg.answer("🚫 Аккаунт забанен.")
+        not_subbed = await check_subscriptions(msg.bot, uid)
+        if not_subbed:
+            text = "📢 <b>Для использования бота подпишись на каналы:</b>\n\n" + \
+                   "\n".join(f"• {esc(ch['title'])}" for ch in not_subbed)
+            return await msg.answer(text, reply_markup=subscription_kb(not_subbed))
         await delete_captcha(uid)
         await msg.answer(welcome_text(), reply_markup=main_menu_kb())
         return
@@ -758,13 +798,30 @@ async def cmd_start(msg: Message, state: FSMContext):
     await msg.answer(welcome_text(), reply_markup=main_menu_kb())
 
 
+@router.callback_query(F.data == "sub:check")
+async def sub_check(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = cb.from_user.id
+    not_subbed = await check_subscriptions(cb.bot, uid)
+    if not_subbed:
+        text = "❌ <b>Ты ещё не подписан на:</b>\n\n" + \
+               "\n".join(f"• {esc(ch['title'])}" for ch in not_subbed)
+        try:
+            await cb.message.edit_text(text, reply_markup=subscription_kb(not_subbed))
+        except TelegramBadRequest:
+            await cb.message.answer(text, reply_markup=subscription_kb(not_subbed))
+        return await cb.answer("❌ Не все каналы пройдены", show_alert=True)
+    await cb.message.edit_text(welcome_text(), reply_markup=main_menu_kb())
+    await cb.answer("✅ Подписка подтверждена")
+
+
 @router.message(Command("cancel"))
 async def cmd_cancel(msg: Message, state: FSMContext):
     await state.clear()
     await msg.answer("❌ Отменено.", reply_markup=main_menu_kb())
 
 
-# ── АДМИН-КОМАНДЫ (до FSM, чтобы не перехватывались состояниями) ──
+# ── АДМИН-КОМАНДЫ ───────────────────────────────────────────
 @router.message(Command("admin"))
 async def cmd_admin(msg: Message, state: FSMContext):
     if not is_admin(msg.from_user.id):
@@ -778,6 +835,8 @@ async def cmd_settings(msg: Message, state: FSMContext):
     if not is_admin(msg.from_user.id):
         return
     await state.clear()
+    channels = await get_required_channels()
+    ch_list = "\n".join(f"• {esc(c['title'])} (<code>{esc(c['chat_id'])}</code>)" for c in channels) or "—"
     await msg.answer(
         f"⚙️ <b>Настройки</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
@@ -789,8 +848,7 @@ async def cmd_settings(msg: Message, state: FSMContext):
         f"🔗 Бонус за реферала: <b>{fmt(REFERRAL_BONUS)}</b>\n"
         f"⏳ Мин. возраст реферера: <b>{REFERRER_MIN_AGE_MIN} мин</b>\n"
         f"⏱ Cooldown вывода: <b>{WITHDRAWAL_COOLDOWN_HOURS} ч</b>\n\n"
-        f"Изменить: <code>/set key value</code>\n"
-        f"Например: <code>/set cpm 1.5</code>"
+        f"📢 <b>Обязательные каналы:</b>\n{ch_list}"
     )
 
 
@@ -811,90 +869,6 @@ async def cmd_set(msg: Message, state: FSMContext):
     if not ok:
         return await msg.answer(f"❌ Неизвестный ключ: <code>{esc(key)}</code>")
     await msg.answer(f"✅ <code>{esc(key)}</code> = <b>{esc(value)}</b>")
-
-
-@router.message(Command("user"))
-async def cmd_user(msg: Message, state: FSMContext):
-    if not is_admin(msg.from_user.id):
-        return
-    await state.clear()
-    parts = (msg.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        return await msg.answer("Использование: /user &lt;user_id&gt;")
-    uid = int(parts[1])
-    user = await get_user(uid)
-    if not user:
-        return await msg.answer("❌ Пользователь не найден")
-    tk = await get_user_tk_stats(uid)
-    await msg.answer(
-        f"👤 <b>Пользователь</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
-        f"🆔 ID: <code>{uid}</code>\n"
-        f"📛 Имя: {esc(user['first_name'])}\n"
-        f"👤 @{esc(user['username'] or '—')}\n"
-        f"💰 Баланс: {fmt(user['balance'])}\n"
-        f"📊 Всего заработано: {fmt(user['total_earned'])}\n"
-        f"👥 Рефералов: {user['referrals_count']}\n"
-        f"🎬 Видео: {user['tiktok_count']} (одобрено {tk['cnt']})\n"
-        f"📊 Просмотры TikTok: {tk['views']:,}\n"
-        f"🚫 Бан: {'<b>ДА</b>' if user['is_banned'] else 'нет'}"
-    )
-
-
-@router.message(Command("ban"))
-async def cmd_ban(msg: Message, state: FSMContext):
-    if not is_admin(msg.from_user.id):
-        return
-    await state.clear()
-    parts = (msg.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        return await msg.answer("Использование: /ban &lt;user_id&gt; [причина]")
-    uid = int(parts[1])
-    reason = " ".join(parts[2:]) or "Нарушение правил"
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
-        await db.execute("DELETE FROM captcha_pending WHERE user_id=?", (uid,))
-        await db.commit()
-    await msg.answer(f"✅ Пользователь {uid} забанен.\nПричина: {esc(reason)}")
-    try:
-        await msg.bot.send_message(uid, f"🚫 <b>Ваш аккаунт забанен</b>\nПричина: {esc(reason)}")
-    except Exception:
-        pass
-
-
-@router.message(Command("unban"))
-async def cmd_unban(msg: Message, state: FSMContext):
-    if not is_admin(msg.from_user.id):
-        return
-    await state.clear()
-    parts = (msg.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        return await msg.answer("Использование: /unban &lt;user_id&gt;")
-    uid = int(parts[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
-        await db.commit()
-    await msg.answer(f"✅ Пользователь {uid} разбанен.")
-
-
-@router.message(Command("addbal"))
-async def cmd_addbal(msg: Message, state: FSMContext):
-    if not is_admin(msg.from_user.id):
-        return
-    await state.clear()
-    parts = (msg.text or "").split()
-    if len(parts) != 3:
-        return await msg.answer("Использование: /addbal &lt;user_id&gt; &lt;amount&gt;")
-    try:
-        uid = int(parts[1])
-        amount = float(parts[2].replace(",", "."))
-    except ValueError:
-        return await msg.answer("❌ Неверный формат")
-    user = await get_user(uid)
-    if not user:
-        return await msg.answer("❌ Пользователь не найден")
-    await add_balance(uid, amount, "admin_adjust", {"admin": msg.from_user.id})
-    await msg.answer(f"✅ Баланс {uid} изменён на <b>{amount:+.2f}$</b>")
 
 
 # ── КАПЧА ────────────────────────────────────────────────────
@@ -947,6 +921,13 @@ async def cap_answer(cb: CallbackQuery, state: FSMContext):
             except Exception:
                 pass
 
+    not_subbed = await check_subscriptions(cb.bot, uid)
+    if not_subbed:
+        text = "📢 <b>Для использования бота подпишись на каналы:</b>\n\n" + \
+               "\n".join(f"• {esc(ch['title'])}" for ch in not_subbed)
+        await cb.message.edit_text(text, reply_markup=subscription_kb(not_subbed))
+        return await cb.answer("✅ Проверка пройдена, подпишись на каналы")
+
     await cb.message.edit_text(welcome_text(), reply_markup=main_menu_kb())
     await cb.answer("✅ Проверка пройдена")
 
@@ -955,6 +936,11 @@ async def cap_answer(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "menu:main")
 async def menu_main(cb: CallbackQuery, state: FSMContext):
     await state.clear()
+    not_subbed = await check_subscriptions(cb.bot, cb.from_user.id)
+    if not_subbed:
+        text = "📢 <b>Подпишись на каналы:</b>\n\n" + "\n".join(f"• {esc(ch['title'])}" for ch in not_subbed)
+        await cb.message.edit_text(text, reply_markup=subscription_kb(not_subbed))
+        return await cb.answer()
     await cb.message.edit_text(welcome_text(), reply_markup=main_menu_kb())
     await cb.answer()
 
@@ -970,8 +956,7 @@ async def menu_profile(cb: CallbackQuery, state: FSMContext):
     best = await get_best_video(uid)
     best_line = f"\n   🏆 Лучшее: {best['views_count']:,} 👀 (+{best['final_payout']:.2f}$)" if best else ""
     text = (
-        f"👤 <b>Профиль</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>Профиль</b>\n━━━━━━━━━━━━━━━━━\n"
         f"🆔 ID: <code>{uid}</code>\n"
         f"💰 Баланс: <b>{fmt(user['balance'])}</b>\n"
         f"📊 Всего заработано: {fmt(user['total_earned'])}\n"
@@ -1011,8 +996,7 @@ async def menu_ref(cb: CallbackQuery, state: FSMContext):
     me = await cb.bot.get_me()
     link = f"https://t.me/{me.username}?start={uid}"
     text = (
-        f"🔗 <b>Реферальная ссылка</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
+        f"🔗 <b>Реферальная ссылка</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"<code>{link}</code>\n\n"
         f"📌 <b>Как это работает:</b>\n"
         f"1. Отправь ссылку другу\n"
@@ -1051,8 +1035,7 @@ async def menu_top(cb: CallbackQuery, state: FSMContext):
 async def menu_help(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     text = (
-        "ℹ️ <b>Как это работает</b>\n"
-        "━━━━━━━━━━━━━━━━━\n\n"
+        "ℹ️ <b>Как это работает</b>\n━━━━━━━━━━━━━━━━━\n\n"
         "🔗 <b>Рефералы</b>\n"
         f"• Приглашаешь друга → +{fmt(REFERRAL_BONUS)}\n"
         "• Друг проходит капчу → бонус зачисляется\n"
@@ -1078,31 +1061,30 @@ async def menu_help(cb: CallbackQuery, state: FSMContext):
 async def menu_withdraw(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     uid = cb.from_user.id
+    not_subbed = await check_subscriptions(cb.bot, uid)
+    if not_subbed:
+        return await cb.answer("📢 Сначала подпишись на каналы!", show_alert=True)
     user = await get_user(uid)
     if user["is_banned"]:
         return await cb.answer("Аккаунт забанен", show_alert=True)
     if await has_pending_withdrawal(uid):
-        return await cb.answer("⏳ У тебя уже есть заявка в обработке. Дождись решения.", show_alert=True)
+        return await cb.answer("⏳ Уже есть заявка в обработке", show_alert=True)
     if user["balance"] < MIN_WITHDRAW:
         need = MIN_WITHDRAW - user["balance"]
         need_refs = int(need / REFERRAL_BONUS) + 1 if REFERRAL_BONUS > 0 else 0
         await cb.message.edit_text(
-            f"❌ <b>Недостаточно средств</b>\n"
-            f"━━━━━━━━━━━━━━━━━\n\n"
+            f"❌ <b>Недостаточно средств</b>\n━━━━━━━━━━━━━━━━━\n\n"
             f"💰 Баланс: {fmt(user['balance'])}\n"
             f"📊 Минимум: {fmt(MIN_WITHDRAW)}\n"
-            f"🔗 Нужно ещё ~{fmt(need)} (~{need_refs} рефералов)\n\n"
-            f"Пригласи друзей или загрузи видео!",
+            f"🔗 Нужно ещё ~{fmt(need)} (~{need_refs} рефералов)",
             reply_markup=back_kb()
         )
         return await cb.answer()
     await state.set_state(WD.amount)
     await cb.message.edit_text(
-        f"💸 <b>Вывод средств</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
+        f"💸 <b>Вывод средств</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"💰 Доступно: <b>{fmt(user['balance'])}</b>\n"
-        f"📊 Минимум: {fmt(MIN_WITHDRAW)}\n\n"
-        f"Введи сумму:",
+        f"📊 Минимум: {fmt(MIN_WITHDRAW)}\n\nВведи сумму:",
         reply_markup=cancel_kb()
     )
     await cb.answer()
@@ -1146,12 +1128,10 @@ async def wd_wallet(msg: Message, state: FSMContext):
     await state.set_state(WD.confirm)
     amount = data["amount"]
     await msg.answer(
-        f"📋 <b>Проверь заявку:</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
+        f"📋 <b>Проверь заявку:</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"💵 Сумма: <b>{fmt(amount)}</b>\n"
         f"📌 Метод: {method}\n"
-        f"🔢 Реквизиты: <code>{esc(res)}</code>\n\n"
-        f"Подтверди отправку:",
+        f"🔢 Реквизиты: <code>{esc(res)}</code>\n\nПодтверди:",
         reply_markup=confirm_kb()
     )
 
@@ -1167,20 +1147,17 @@ async def wd_confirm(cb: CallbackQuery, state: FSMContext):
     wid = await create_withdrawal(cb.from_user.id, amount, method, wallet)
     await state.clear()
     await cb.message.edit_text(
-        f"✅ <b>Заявка создана</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
+        f"✅ <b>Заявка создана</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"🆔 Заявка №{wid}\n"
         f"💵 Сумма: <b>{fmt(amount)}</b>\n"
         f"📌 Метод: {method}\n"
         f"🔢 Реквизиты: <code>{esc(wallet)}</code>\n"
-        f"⏳ Статус: ожидает обработки\n\n"
-        f"Баланс заморожен до решения админа.",
+        f"⏳ Статус: ожидает обработки",
         reply_markup=back_kb()
     )
     await cb.answer()
     admin_text = (
-        f"💸 <b>Заявка на вывод №{wid}</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
+        f"💸 <b>Заявка на вывод №{wid}</b>\n━━━━━━━━━━━━━━━━━\n"
         f"👤 @{esc(cb.from_user.username or '—')} (ID: <code>{cb.from_user.id}</code>)\n"
         f"💵 Сумма: <b>{fmt(amount)}</b>\n"
         f"📌 Метод: {method}\n"
@@ -1193,9 +1170,11 @@ async def wd_confirm(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "menu:tiktok")
 async def menu_tiktok(cb: CallbackQuery, state: FSMContext):
     await state.clear()
+    not_subbed = await check_subscriptions(cb.bot, cb.from_user.id)
+    if not_subbed:
+        return await cb.answer("📢 Сначала подпишись на каналы!", show_alert=True)
     text = (
-        "🎬 <b>TikTok Задание</b>\n"
-        "━━━━━━━━━━━━━━━━━\n\n"
+        "🎬 <b>TikTok Задание</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"💰 Ставка: <b>{CPM:.2f}$</b> за 1000 просмотров\n"
         f"📊 Минимум: {MIN_VIEWS} просмотров\n"
         "🔥 Бонус: <b>+20%</b> за 100k+ просмотров\n"
@@ -1204,8 +1183,7 @@ async def menu_tiktok(cb: CallbackQuery, state: FSMContext):
         "1. Видео про Black Box\n"
         f"2. В описании: <b>{TIKTOK_CHANNEL}</b>\n"
         "3. Длина от 15 сек\n"
-        "4. Скриншот статистики\n\n"
-        "⚠️ Накрутка = бан"
+        "4. Скриншот статистики\n\n⚠️ Накрутка = бан"
     )
     await cb.message.edit_text(text, reply_markup=tiktok_menu_kb(), link_preview_options=NO_PREVIEW)
     await cb.answer()
@@ -1214,8 +1192,7 @@ async def menu_tiktok(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "tk:rules")
 async def tk_rules(cb: CallbackQuery):
     text = (
-        f"📖 <b>Правила TikTok-заданий</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
+        f"📖 <b>Правила TikTok-заданий</b>\n━━━━━━━━━━━━━━━━━\n\n"
         f"1. Видео про Black Box\n"
         f"2. В описании: <b>{TIKTOK_CHANNEL}</b>\n"
         f"3. Длина от 15 сек\n"
@@ -1224,8 +1201,7 @@ async def tk_rules(cb: CallbackQuery):
         f"6. Проверка до 24ч\n\n"
         f"💡 <b>Бонусы:</b>\n"
         f"🔥 +20% за 100k+ (авто)\n"
-        f"💎 +10% за качество (админ)\n\n"
-        f"🚫 Накрутка = бан"
+        f"💎 +10% за качество (админ)\n\n🚫 Накрутка = бан"
     )
     await cb.message.edit_text(text, reply_markup=tiktok_menu_kb())
     await cb.answer()
@@ -1250,18 +1226,18 @@ async def tk_url(msg: Message, state: FSMContext):
         return
     url = (msg.text or "").strip()
     if not is_tiktok_url(url):
-        return await msg.answer("❌ Это не похоже на ссылку TikTok. Попробуй ещё раз.")
+        return await msg.answer("❌ Это не похоже на ссылку TikTok.")
     vid = parse_video_id(url)
     if await video_exists(vid):
         await state.clear()
-        return await msg.answer("❌ Это видео уже отправляли. Одно видео = одна заявка.", reply_markup=back_kb())
+        return await msg.answer("❌ Это видео уже отправляли.", reply_markup=back_kb())
     today = await count_tiktok_today(msg.from_user.id)
     if today >= MAX_VIDEOS_PER_DAY:
         await state.clear()
-        return await msg.answer(f"❌ Лимит: {MAX_VIDEOS_PER_DAY} видео в сутки. Попробуй завтра.", reply_markup=back_kb())
+        return await msg.answer(f"❌ Лимит: {MAX_VIDEOS_PER_DAY} видео в сутки.", reply_markup=back_kb())
     await state.update_data(url=url, vid=vid)
     await state.set_state(TK.screenshot)
-    await msg.answer("📸 <b>Шаг 2/2</b>\n\nПришли скриншот статистики просмотров из TikTok (фото).", reply_markup=cancel_kb())
+    await msg.answer("📸 <b>Шаг 2/2</b>\n\nПришли скриншот статистики (фото):", reply_markup=cancel_kb())
 
 
 @router.message(TK.screenshot, F.photo)
@@ -1272,23 +1248,18 @@ async def tk_screenshot(msg: Message, state: FSMContext):
     sub = await get_tiktok(tid)
     await state.clear()
     await msg.answer(
-        f"✅ <b>Заявка отправлена!</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
+        f"✅ <b>Заявка отправлена!</b>\n━━━━━━━━━━━━━━━━━\n"
         f"🆔 Заявка №{tid}\n"
         f"🔗 <a href=\"{esc(sub['video_url'])}\">Видео</a>\n"
-        f"⏳ Статус: на проверке (до 24ч)\n\n"
-        f"💰 Ставка: {CPM:.2f}$ за 1000 👀\n"
-        f"Ты получишь уведомление после проверки.",
-        reply_markup=back_kb(),
-        link_preview_options=NO_PREVIEW
+        f"⏳ На проверке (до 24ч)\n\n"
+        f"💰 Ставка: {CPM:.2f}$ за 1000 👀",
+        reply_markup=back_kb(), link_preview_options=NO_PREVIEW
     )
     admin_caption = (
-        f"🎬 <b>Новая TikTok заявка №{tid}</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
+        f"🎬 <b>Новая TikTok заявка №{tid}</b>\n━━━━━━━━━━━━━━━━━\n"
         f"👤 @{esc(msg.from_user.username or '—')} (ID: <code>{msg.from_user.id}</code>)\n"
         f"🔗 <a href=\"{esc(sub['video_url'])}\">Видео</a>\n"
-        f"📅 {sub['submitted_at'][:16].replace('T', ' ')}\n\n"
-        f"Нажми «✏️ Ввести просмотры» для расчёта."
+        f"📅 {sub['submitted_at'][:16].replace('T', ' ')}"
     )
     await notify_admins_photo(msg.bot, screenshot_id, admin_caption, admin_tk_initial_kb(tid))
 
@@ -1300,11 +1271,14 @@ async def tk_screenshot_wrong(msg: Message):
     await msg.answer("❌ Нужно фото. Отправь скриншот как изображение.")
 
 
-# ── АДМИН CALLBACKS ──────────────────────────────────────────
+# ════════════════════════════════════════════════════════════
+# АДМИН-ПАНЕЛЬ
+# ════════════════════════════════════════════════════════════
 @router.callback_query(F.data == "admin:menu")
-async def admin_menu_back(cb: CallbackQuery):
+async def admin_menu_back(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return await cb.answer("Нет доступа", show_alert=True)
+    await state.clear()
     await cb.message.edit_text("⚙️ <b>Админ-панель</b>", reply_markup=admin_menu_kb())
     await cb.answer()
 
@@ -1314,22 +1288,281 @@ async def admin_stats(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return await cb.answer("Нет доступа", show_alert=True)
     s = await get_admin_stats()
+    channels = await get_required_channels()
     text = (
-        f"📊 <b>Статистика</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>Статистика</b>\n━━━━━━━━━━━━━━━━━\n"
         f"👥 Юзеров: <b>{s['users']}</b> (забанено: {s['banned']})\n"
         f"💰 Балансы: {fmt(s['total_balance'])}\n"
         f"💸 Выплачено: {fmt(s['paid_out'])}\n"
         f"🎬 TikTok: {fmt(s['tiktok_paid'])}\n"
         f"🔗 Рефералы: {fmt(s['ref_paid'])}\n"
         f"⏳ Выводов: <b>{s['pending_wd']}</b>\n"
-        f"⏳ TikTok: <b>{s['pending_tk']}</b>\n\n"
+        f"⏳ TikTok: <b>{s['pending_tk']}</b>\n"
+        f"📢 Каналов: <b>{len(channels)}</b>\n\n"
         f"⚙️ CPM: {CPM:.2f}$ · Мин.вывод: {fmt(MIN_WITHDRAW)} · Мин.просм.: {MIN_VIEWS}"
     )
     await cb.message.edit_text(text, reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
     await cb.answer()
 
 
+@router.callback_query(F.data == "admin:settings")
+async def admin_settings(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    text = (
+        f"⚙️ <b>Настройки</b>\n━━━━━━━━━━━━━━━━━\n\n"
+        f"💵 CPM: <b>{CPM:.2f}$</b>\n"
+        f"📊 Мин. просмотров: <b>{MIN_VIEWS}</b>\n"
+        f"📈 Макс. просмотров: <b>{MAX_VIEWS}</b>\n"
+        f"⚡ Лимит видео/сутки: <b>{MAX_VIDEOS_PER_DAY}</b>\n"
+        f"💸 Мин. вывод: <b>{fmt(MIN_WITHDRAW)}</b>\n"
+        f"🔗 Бонус за реферала: <b>{fmt(REFERRAL_BONUS)}</b>\n"
+        f"⏳ Мин. возраст реферера: <b>{REFERRER_MIN_AGE_MIN} мин</b>\n"
+        f"⏱ Cooldown: <b>{WITHDRAWAL_COOLDOWN_HOURS} ч</b>\n\n"
+        f"Изменить: <code>/set key value</code>\n"
+        f"Например: <code>/set cpm 1.5</code>"
+    )
+    await cb.message.edit_text(text, reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
+    await cb.answer()
+
+
+# ── КАНАЛЫ ───────────────────────────────────────────────────
+@router.callback_query(F.data == "admin:channels")
+async def admin_channels_list(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.clear()
+    channels = await get_required_channels()
+    if not channels:
+        text = "📢 <b>Обязательные каналы</b>\n━━━━━━━━━━━━━━━━━\n\nСписок пуст."
+    else:
+        lines = ["📢 <b>Обязательные каналы</b>", "━━━━━━━━━━━━━━━━━", ""]
+        for c in channels:
+            lines.append(f"• #{c['id']} · <b>{esc(c['title'])}</b> · <code>{esc(c['chat_id'])}</code>")
+        text = "\n".join(lines)
+    rows = []
+    for c in channels:
+        rows.append([btn(f"🗑 Удалить #{c['id']} {c['title']}", f"adch:del:{c['id']}")])
+    rows.append([btn("➕ Добавить канал", "adch:add")])
+    rows.append([btn("🔙 Назад", "admin:menu")])
+    await cb.message.edit_text(text, reply_markup=kb(rows))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adch:add")
+async def adch_add_start(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminChannel.waiting_id)
+    await cb.message.edit_text(
+        "➕ <b>Добавить канал</b>\n\n"
+        "Шаг 1/3: Пришли ID канала или @username:\n"
+        "Примеры: <code>-1001234567890</code> или <code>@my_channel</code>",
+        reply_markup=cancel_kb()
+    )
+    await cb.answer()
+
+
+@router.message(AdminChannel.waiting_id)
+async def adch_waiting_id(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    chat_id = (msg.text or "").strip()
+    if not (chat_id.startswith("@") or chat_id.lstrip("-").isdigit()):
+        return await msg.answer("❌ Введи ID (число) или @username")
+    await state.update_data(chat_id=chat_id)
+    await state.set_state(AdminChannel.waiting_title)
+    await msg.answer("✏️ Введи название канала (для отображения):")
+
+
+@router.message(AdminChannel.waiting_title)
+async def adch_waiting_title(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    title = (msg.text or "").strip()[:64]
+    await state.update_data(title=title)
+    await state.set_state(AdminChannel.waiting_link)
+    await msg.answer(
+        "🔗 Введи ссылку-приглашение (или «-» если публичный канал):"
+    )
+
+
+@router.message(AdminChannel.waiting_link)
+async def adch_waiting_link(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    link = (msg.text or "").strip()
+    if link == "-":
+        link = None
+    data = await state.get_data()
+    cid = await add_required_channel(data["chat_id"], data["title"], link)
+    await state.clear()
+    await msg.answer(f"✅ Канал #{cid} добавлен!", reply_markup=admin_menu_kb())
+
+
+@router.callback_query(F.data.startswith("adch:del:"))
+async def adch_del(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    cid = int(cb.data.split(":")[2])
+    await remove_required_channel(cid)
+    await cb.answer("✅ Удалён")
+    await admin_channels_list(cb, None)
+
+
+# ── ПОЛЬЗОВАТЕЛИ ─────────────────────────────────────────────
+@router.callback_query(F.data == "admin:users")
+async def admin_users_menu(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.clear()
+    rows = [
+        [btn("🔍 Найти пользователя", "adus:find")],
+        [btn("💰 Изменить баланс", "adus:bal")],
+        [btn("🚫 Забанить", "adus:ban"), btn("✅ Разбанить", "adus:unban")],
+        [btn("🔙 Назад", "admin:menu")],
+    ]
+    await cb.message.edit_text("👥 <b>Управление пользователями</b>", reply_markup=kb(rows))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adus:find")
+async def adus_find(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminUser.waiting_query)
+    await cb.message.edit_text("🔍 Введи ID или @username пользователя:", reply_markup=cancel_kb())
+    await cb.answer()
+
+
+@router.message(AdminUser.waiting_query)
+async def adus_find_do(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    q = (msg.text or "").strip()
+    user = None
+    if q.isdigit():
+        user = await get_user(int(q))
+    else:
+        user = await find_user_by_username(q)
+    await state.clear()
+    if not user:
+        return await msg.answer("❌ Пользователь не найден", reply_markup=admin_menu_kb())
+    tk = await get_user_tk_stats(user["user_id"])
+    await msg.answer(
+        f"👤 <b>Пользователь</b>\n━━━━━━━━━━━━━━━━━\n"
+        f"🆔 ID: <code>{user['user_id']}</code>\n"
+        f"📛 Имя: {esc(user['first_name'])}\n"
+        f"👤 @{esc(user['username'] or '—')}\n"
+        f"💰 Баланс: <b>{fmt(user['balance'])}</b>\n"
+        f"📊 Заработано: {fmt(user['total_earned'])}\n"
+        f"👥 Рефералов: <b>{user['referrals_count']}</b>\n"
+        f"🎬 Видео: {user['tiktok_count']} (одобрено {tk['cnt']})\n"
+        f"📈 Просмотры: {tk['views']:,}\n"
+        f"🚫 Бан: {'<b>ДА</b>' if user['is_banned'] else 'нет'}",
+        reply_markup=admin_menu_kb()
+    )
+
+
+@router.callback_query(F.data == "adus:bal")
+async def adus_bal(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminUser.waiting_amount)
+    await cb.message.edit_text(
+        "💰 Введи: <code>ID СУММА</code>\nНапример: <code>123456789 10.5</code>\n"
+        "Сумма может быть отрицательной.",
+        reply_markup=cancel_kb()
+    )
+    await cb.answer()
+
+
+@router.message(AdminUser.waiting_amount)
+async def adus_bal_do(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    parts = (msg.text or "").split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        return await msg.answer("❌ Формат: ID СУММА")
+    try:
+        uid = int(parts[0])
+        amt = float(parts[1].replace(",", "."))
+    except ValueError:
+        return await msg.answer("❌ Неверные числа")
+    user = await get_user(uid)
+    if not user:
+        return await msg.answer("❌ Не найден")
+    await add_balance(uid, amt, "admin_adjust", {"admin": msg.from_user.id})
+    await state.clear()
+    await msg.answer(f"✅ Баланс {uid} изменён на <b>{amt:+.2f}$</b>", reply_markup=admin_menu_kb())
+
+
+@router.callback_query(F.data == "adus:ban")
+async def adus_ban(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminUser.waiting_ban_id)
+    await cb.message.edit_text("🚫 Введи ID пользователя для бана:", reply_markup=cancel_kb())
+    await cb.answer()
+
+
+@router.message(AdminUser.waiting_ban_id)
+async def adus_ban_do(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    if not (msg.text or "").strip().isdigit():
+        return await msg.answer("❌ Введи числовой ID")
+    uid = int(msg.text.strip())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
+        await db.execute("DELETE FROM captcha_pending WHERE user_id=?", (uid,))
+        await db.commit()
+    await state.clear()
+    await msg.answer(f"✅ {uid} забанен", reply_markup=admin_menu_kb())
+    try:
+        await msg.bot.send_message(uid, "🚫 <b>Твой аккаунт забанен</b>")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "adus:unban")
+async def adus_unban(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminUser.waiting_unban_id)
+    await cb.message.edit_text("✅ Введи ID пользователя для разбана:", reply_markup=cancel_kb())
+    await cb.answer()
+
+
+@router.message(AdminUser.waiting_unban_id)
+async def adus_unban_do(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    if not (msg.text or "").strip().isdigit():
+        return await msg.answer("❌ Введи числовой ID")
+    uid = int(msg.text.strip())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
+        await db.commit()
+    await state.clear()
+    await msg.answer(f"✅ {uid} разбанен", reply_markup=admin_menu_kb())
+
+
+# ── ВЫВОДЫ ───────────────────────────────────────────────────
 @router.callback_query(F.data == "admin:wd")
 async def admin_wd_list(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
@@ -1341,101 +1574,12 @@ async def admin_wd_list(cb: CallbackQuery):
     rows = []
     for i in items:
         lines.append(f"№{i['id']} · {fmt(i['amount'])} · {i['method']} · id{i['user_id']}")
-        rows.append([
-            btn(f"✅ №{i['id']}", f"adwd:ok:{i['id']}"),
-            btn("❌", f"adwd:no:{i['id']}")
-        ])
+        rows.append([btn(f"✅ №{i['id']}", f"adwd:ok:{i['id']}"), btn("❌", f"adwd:no:{i['id']}")])
     rows.append([btn("🔙 Назад", "admin:menu")])
     await cb.message.edit_text("\n".join(lines), reply_markup=kb(rows))
     await cb.answer()
 
 
-@router.callback_query(F.data == "admin:tk")
-async def admin_tk_list(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return await cb.answer("Нет доступа", show_alert=True)
-    items = await get_pending_tiktoks(20)
-    if not items:
-        return await cb.message.edit_text("✅ Нет TikTok заявок.", reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
-    lines = ["🎬 <b>TikTok заявки</b>", "━━━━━━━━━━━━━━━━━", ""]
-    rows = []
-    for i in items:
-        lines.append(f"№{i['id']} · id{i['user_id']}")
-        rows.append([btn(f"№{i['id']}", f"adtk:view:{i['id']}")])
-    rows.append([btn("🔙 Назад", "admin:menu")])
-    await cb.message.edit_text("\n".join(lines), reply_markup=kb(rows))
-    await cb.answer()
-
-
-@router.callback_query(F.data == "admin:settings")
-async def admin_settings(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return await cb.answer("Нет доступа", show_alert=True)
-    text = (
-        f"⚙️ <b>Настройки</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
-        f"💵 CPM: <b>{CPM:.2f}$</b>\n"
-        f"📊 Мин. просмотров: <b>{MIN_VIEWS}</b>\n"
-        f"📈 Макс. просмотров: <b>{MAX_VIEWS}</b>\n"
-        f"⚡ Лимит видео/сутки: <b>{MAX_VIDEOS_PER_DAY}</b>\n"
-        f"💸 Мин. вывод: <b>{fmt(MIN_WITHDRAW)}</b>\n"
-        f"🔗 Бонус за реферала: <b>{fmt(REFERRAL_BONUS)}</b>\n"
-        f"⏳ Мин. возраст реферера: <b>{REFERRER_MIN_AGE_MIN} мин</b>\n\n"
-        f"Изменить: <code>/set key value</code>"
-    )
-    await cb.message.edit_text(text, reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
-    await cb.answer()
-
-
-@router.callback_query(F.data == "admin:broadcast")
-async def admin_bc_start(cb: CallbackQuery, state: FSMContext):
-    if not is_admin(cb.from_user.id):
-        return await cb.answer("Нет доступа", show_alert=True)
-    await state.set_state(AdminBroadcast.waiting)
-    await cb.message.edit_text(
-        "📢 <b>Рассылка</b>\n\nОтправь сообщение (текст или фото с подписью) для всех юзеров.",
-        reply_markup=kb([[btn("❌ Отмена", "admin:menu")]])
-    )
-    await cb.answer()
-
-
-@router.message(AdminBroadcast.waiting)
-async def admin_bc_send(msg: Message, state: FSMContext):
-    if not is_admin(msg.from_user.id):
-        return
-    await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id FROM users WHERE is_banned=0") as cur:
-            users = [r[0] for r in await cur.fetchall()]
-    if not users:
-        return await msg.answer("❌ Нет пользователей для рассылки.")
-    status_msg = await msg.answer(f"📢 Отправляю... 0/{len(users)}")
-    success = fail = 0
-    for i, uid in enumerate(users):
-        try:
-            if msg.photo:
-                await msg.bot.send_photo(uid, msg.photo[-1].file_id, caption=msg.caption or "")
-            elif msg.text:
-                await msg.bot.send_message(uid, msg.text)
-            else:
-                fail += 1
-                continue
-            success += 1
-        except Exception:
-            fail += 1
-        if (i + 1) % 20 == 0:
-            try:
-                await status_msg.edit_text(f"📢 Отправляю... {i+1}/{len(users)}")
-            except Exception:
-                pass
-    try:
-        await status_msg.edit_text(f"✅ <b>Рассылка завершена</b>\n📤 Отправлено: <b>{success}</b>\n❌ Ошибок: {fail}")
-    except Exception:
-        pass
-    await msg.answer("⚙️ <b>Админ-панель</b>", reply_markup=admin_menu_kb())
-
-
-# ── АДМИН: ВЫВОДЫ ────────────────────────────────────────────
 @router.callback_query(F.data.startswith("adwd:ok:"))
 async def admin_wd_ok(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
@@ -1498,7 +1642,24 @@ async def admin_wd_reject_reason(msg: Message, state: FSMContext):
         pass
 
 
-# ── АДМИН: TIKTOK ────────────────────────────────────────────
+# ── TIKTOK ЗАЯВКИ ───────────────────────────────────────────
+@router.callback_query(F.data == "admin:tk")
+async def admin_tk_list(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    items = await get_pending_tiktoks(20)
+    if not items:
+        return await cb.message.edit_text("✅ Нет TikTok заявок.", reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
+    lines = ["🎬 <b>TikTok заявки</b>", "━━━━━━━━━━━━━━━━━", ""]
+    rows = []
+    for i in items:
+        lines.append(f"№{i['id']} · id{i['user_id']}")
+        rows.append([btn(f"№{i['id']}", f"adtk:view:{i['id']}")])
+    rows.append([btn("🔙 Назад", "admin:menu")])
+    await cb.message.edit_text("\n".join(lines), reply_markup=kb(rows))
+    await cb.answer()
+
+
 @router.callback_query(F.data.startswith("adtk:view:"))
 async def admin_tk_view(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
@@ -1509,15 +1670,21 @@ async def admin_tk_view(cb: CallbackQuery):
         return await cb.answer("Не найдено", show_alert=True)
     if sub["status"] != "pending":
         return await cb.answer(f"Статус: {sub['status']}", show_alert=True)
-    if sub["views_count"] > 0:
-        calc = calc_payout(sub["views_count"], sub["bonus_viral"], sub["bonus_quality"])
-        await cb.message.answer(_tk_preview_text(sub, calc), reply_markup=admin_tk_preview_kb(tid, sub))
-    else:
-        await cb.message.answer(
-            f"🎬 Заявка №{tid}\n🔗 <a href=\"{esc(sub['video_url'])}\">Видео</a>\n\nПросмотры ещё не введены.",
-            reply_markup=admin_tk_initial_kb(tid),
-            link_preview_options=NO_PREVIEW
-        )
+    if sub["screenshot_id"]:
+        try:
+            await cb.message.answer_photo(
+                sub["screenshot_id"],
+                caption=f"🎬 Заявка №{tid}\n👤 id{sub['user_id']}\n🔗 <a href=\"{esc(sub['video_url'])}\">Видео</a>",
+                reply_markup=admin_tk_initial_kb(tid),
+            )
+            return await cb.answer()
+        except Exception:
+            pass
+    await cb.message.answer(
+        f"🎬 Заявка №{tid}\n🔗 <a href=\"{esc(sub['video_url'])}\">Видео</a>\n\nПросмотры ещё не введены.",
+        reply_markup=admin_tk_initial_kb(tid),
+        link_preview_options=NO_PREVIEW
+    )
     await cb.answer()
 
 
@@ -1528,10 +1695,10 @@ async def admin_tk_views(cb: CallbackQuery, state: FSMContext):
     tid = int(cb.data.split(":")[2])
     sub = await get_tiktok(tid)
     if not sub or sub["status"] != "pending":
-        return await cb.answer("Заявка уже обработана", show_alert=True)
+        return await cb.answer("Уже обработана", show_alert=True)
     await state.update_data(tid=tid)
     await state.set_state(AdminTK.views)
-    await cb.message.answer(f"✏️ Введи количество просмотров для заявки №{tid}:\nДиапазон: {MIN_VIEWS} – {MAX_VIEWS:,}")
+    await cb.message.answer(f"✏️ Введи количество просмотров для №{tid}:\nДиапазон: {MIN_VIEWS} – {MAX_VIEWS:,}")
     await cb.answer()
 
 
@@ -1663,14 +1830,90 @@ async def admin_tk_reject_reason(msg: Message, state: FSMContext):
     try:
         await msg.bot.send_message(
             sub["user_id"],
-            f"❌ <b>Видео отклонено</b>\n🆔 Заявка №{tid}\n📌 Причина: {esc(reason)}\n\nПопробуй снять новое видео!"
+            f"❌ <b>Видео отклонено</b>\n🆔 Заявка №{tid}\n📌 Причина: {esc(reason)}"
         )
     except Exception:
         pass
 
 
+# ── РАССЫЛКА ─────────────────────────────────────────────────
+@router.callback_query(F.data == "admin:broadcast")
+async def admin_bc_start(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.set_state(AdminBroadcast.waiting)
+    await cb.message.edit_text(
+        "📢 <b>Рассылка</b>\n\nОтправь сообщение (текст или фото с подписью):",
+        reply_markup=kb([[btn("❌ Отмена", "admin:menu")]])
+    )
+    await cb.answer()
+
+
+@router.message(AdminBroadcast.waiting)
+async def admin_bc_send(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if (msg.text or "").startswith("/"):
+        return
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT user_id FROM users WHERE is_banned=0") as cur:
+            users = [r[0] for r in await cur.fetchall()]
+    if not users:
+        return await msg.answer("❌ Нет пользователей.")
+    status_msg = await msg.answer(f"📢 Отправляю... 0/{len(users)}")
+    success = fail = 0
+    for i, uid in enumerate(users):
+        try:
+            if msg.photo:
+                await msg.bot.send_photo(uid, msg.photo[-1].file_id, caption=msg.caption or "")
+            elif msg.text:
+                await msg.bot.send_message(uid, msg.text)
+            else:
+                fail += 1
+                continue
+            success += 1
+        except Exception:
+            fail += 1
+        if (i + 1) % 20 == 0:
+            try:
+                await status_msg.edit_text(f"📢 Отправляю... {i+1}/{len(users)}")
+            except Exception:
+                pass
+    try:
+        await status_msg.edit_text(f"✅ <b>Рассылка завершена</b>\n📤 Отправлено: <b>{success}</b>\n❌ Ошибок: {fail}")
+    except Exception:
+        pass
+    await msg.answer("⚙️ <b>Админ-панель</b>", reply_markup=admin_menu_kb())
+
+
+@router.callback_query(F.data == "admin:help")
+async def admin_help(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+    text = (
+        "ℹ️ <b>Помощь по админке</b>\n━━━━━━━━━━━━━━━━━\n\n"
+        "⚙️ <b>Команды:</b>\n"
+        "/admin — эта панель\n"
+        "/settings — все настройки\n"
+        "/set key value — изменить настройку\n\n"
+        "🔑 <b>Ключи /set:</b>\n"
+        "• <code>cpm</code> — $ за 1000 просмотров\n"
+        "• <code>min_views</code> — мин. просмотры\n"
+        "• <code>max_views</code> — макс. просмотры\n"
+        "• <code>max_videos_per_day</code> — лимит/сутки\n"
+        "• <code>min_withdraw</code> — мин. вывод\n"
+        "• <code>referral_bonus</code> — бонус за реф.\n"
+        "• <code>referrer_min_age_min</code> — мин. возраст реферера\n"
+        "• <code>withdrawal_cooldown_hours</code> — кулдаун вывода\n\n"
+        "Пример: <code>/set cpm 2.0</code>"
+    )
+    await cb.message.edit_text(text, reply_markup=kb([[btn("🔙 Назад", "admin:menu")]]))
+    await cb.answer()
+
+
 # ════════════════════════════════════════════════════════════
-# HTTP-СЕРВЕР ДЛЯ RENDER (чтобы не ругался на отсутствие порта)
+# HTTP-СЕРВЕР ДЛЯ RENDER
 # ════════════════════════════════════════════════════════════
 async def start_web_server():
     app = web.Application()
@@ -1702,7 +1945,6 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    # Отключаем старый вебхук (если был настроен в Cloudflare)
     try:
         await bot.delete_webhook(drop_pending_updates=True)
     except Exception:
@@ -1718,7 +1960,7 @@ async def main():
         pass
 
     await start_web_server()
-    print("✅ Traffic Black Box запущен на Render")
+    print("✅ Traffic Black Box v3 запущен на Render")
     await dp.start_polling(bot)
 
 
